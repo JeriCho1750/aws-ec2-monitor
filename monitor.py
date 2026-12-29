@@ -34,7 +34,7 @@ def env_number(name, default, low, high, cast=float):
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-HOST = os.getenv("HOST_NAME") or socket.gethostname()
+HOST = os.getenv("HOST_NAME", "").strip() or socket.gethostname()
 MEM_LIMIT = env_number("MEM_THRESHOLD", 90, 1, 100)
 DISK_LIMIT = env_number("DISK_THRESHOLD", 90, 1, 100)
 CPU_LIMIT = env_number("CPU_THRESHOLD", 90, 1, 100)
@@ -45,7 +45,7 @@ CPU_SAMPLES = env_number("CPU_SAMPLES", 5, 1, 1000, int)   # consecutive samples
 INTERVAL = env_number("CHECK_INTERVAL", 60, 5, 3600, int)  # seconds
 REPEAT = env_number("ALERT_REPEAT", 3600, 60, 604800, int)  # seconds
 REPORT_HOUR = env_number("REPORT_HOUR_UTC", 7, 0, 23, int)
-DISKS = [p.strip() for p in os.getenv("DISK_PATHS", "/").split(",") if p.strip()]
+DISKS = [p.strip() for p in os.getenv("DISK_PATHS", "/").split(",") if p.strip()] or ["/"]
 STATE_FILE = os.getenv("STATE_FILE", "").strip() or "/var/lib/aws-monitor/state.json"
 
 
@@ -78,6 +78,7 @@ def send(text):
 
 def load_state():
     """Load persisted alert state and discard malformed data safely."""
+    now = time.time()
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
             state = json.load(f)
@@ -94,13 +95,13 @@ def load_state():
     # Keep only alert timestamps that can be used in cooldown calculations.
     clean_alerts = {}
     for key, timestamp in alerts.items():
-        # Reject booleans and values outside a sane Unix time range, including
+        # Reject booleans, future times and other invalid values, including
         # NaN and Infinity, which would break alert cooldown calculations.
         if (
             isinstance(key, str)
             and isinstance(timestamp, (int, float))
             and not isinstance(timestamp, bool)
-            and 0 <= timestamp < 1e12
+            and 0 <= timestamp <= now + 300  # 5 min of clock drift
         ):
             clean_alerts[key] = timestamp
 
@@ -112,13 +113,20 @@ def load_state():
 
 
 def save_state(state):
-    # Write to a temporary file first so a crash cannot leave a broken state file
+    """Save monitoring state atomically."""
     try:
-        with open(STATE_FILE + ".tmp", "w", encoding="utf-8") as f:
+        directory = os.path.dirname(os.path.abspath(STATE_FILE))
+        os.makedirs(directory, exist_ok=True)
+
+        temp_file = STATE_FILE + ".tmp"
+
+        with open(temp_file, "w", encoding="utf-8") as f:
             json.dump(state, f)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(STATE_FILE + ".tmp", STATE_FILE)
+
+        os.replace(temp_file, STATE_FILE)
+
     except OSError as e:
         log.error("Cannot save state: %s", e)
 
@@ -135,9 +143,11 @@ def check(state, key, value, limit, title):
         if last is None or time.time() - last >= REPEAT:
             if send(f"🔴 {title}: {value:.0f}%"):
                 alerts[key] = time.time()
+                save_state(state)
     elif last is not None and value < limit - MARGIN:
         if send(f"🟢 {title}: back to normal, {value:.0f}%"):
             del alerts[key]
+            save_state(state)
 
 
 def credits_report():
@@ -174,9 +184,20 @@ def disk_usage(path):
 
 
 def daily_report():
-    lines = ["📊 Daily report", credits_report(),
-             f"Memory: {psutil.virtual_memory().percent:.0f}%",
-             f"CPU now: {psutil.cpu_percent(interval=1):.0f}%"]
+    lines = ["📊 Daily report", credits_report()]
+
+    try:
+        lines.append(f"Memory: {psutil.virtual_memory().percent:.0f}%")
+    except Exception as e:
+        log.error("Cannot read memory usage: %s", type(e).__name__)
+        lines.append("Memory: unavailable")
+
+    try:
+        lines.append(f"CPU now: {psutil.cpu_percent(interval=1):.0f}%")
+    except Exception as e:
+        log.error("Cannot read CPU usage: %s", type(e).__name__)
+        lines.append("CPU: unavailable")
+
     for path in DISKS:
         used = disk_usage(path)
         if used is not None:
@@ -194,7 +215,8 @@ def main():
     high_cpu = 0
     low_cpu = 0
     psutil.cpu_percent()  # the first call always returns 0
-    send("✅ Monitoring started")
+    if not send("✅ Monitoring started"):
+        log.warning("Startup notification was not delivered")
 
     while True:
         time.sleep(INTERVAL)
@@ -219,6 +241,7 @@ def main():
         if now.hour >= REPORT_HOUR and state.get("report") != today:
             if send(daily_report()):
                 state["report"] = today
+                save_state(state)
 
         save_state(state)
 

@@ -1,0 +1,46 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check syntax
+        run: |
+          python3 -m py_compile monitor.py
+          bash -n install.sh
+
+  deploy:
+    needs: check
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up SSH
+        env:
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          KNOWN: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$KNOWN" > ~/.ssh/known_hosts
+      - name: Copy files and install
+        env:
+          HOST: ${{ secrets.SSH_HOST }}
+        run: |
+          ssh "ubuntu@$HOST" 'mkdir -p ~/aws-monitor-deploy'
+          scp monitor.py install.sh requirements.txt env.example "ubuntu@$HOST:aws-monitor-deploy/"
+          ssh "ubuntu@$HOST" 'sudo bash ~/aws-monitor-deploy/install.sh'

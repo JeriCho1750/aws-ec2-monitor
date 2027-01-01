@@ -1,11 +1,17 @@
+# Secrets
 .env
 *.env
-!.env.example
-__pycache__/
-*.py[cod]
-*.log
-*.tmp
+*.pem
+*.key
+
+# Python
 venv/
 .venv/
-.idea/
-.vscode/
+__pycache__/
+*.pyc
+
+# Runtime data and archives
+state.json
+state.json.tmp
+*.log
+*.zip
